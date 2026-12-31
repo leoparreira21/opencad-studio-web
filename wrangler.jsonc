@@ -1,0 +1,6 @@
+{
+  // Só arquivos estáticos: não há código no servidor.
+  "name": "leitor-dwg",
+  "compatibility_date": "2026-12-30",
+  "assets": { "directory": "./hospedagem/publico" }
+}

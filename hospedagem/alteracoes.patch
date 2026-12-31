@@ -1,0 +1,161 @@
+diff --git a/crates/ocs_text/src/shape_files.rs b/crates/ocs_text/src/shape_files.rs
+index 6470647a..cfc15c4e 100644
+--- a/crates/ocs_text/src/shape_files.rs
++++ b/crates/ocs_text/src/shape_files.rs
+@@ -70,6 +70,9 @@ fn file_named(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+ /// any letter case, as stored references rarely match the files' case), in an
+ /// AutoCAD-style transmittal `Fonts` folder, or in the configured font folders.
+ pub fn find_shape_file(file: &str, lin_dir: Option<&std::path::Path>) -> Option<String> {
++    if let Some(name) = crate::shx::registered_name(file) {
++        return Some(name);
++    }
+     if let Some(found) = ocs_files::paths::resolve_image_file(file, lin_dir) {
+         return Some(found);
+     }
+diff --git a/crates/ocs_text/src/shx.rs b/crates/ocs_text/src/shx.rs
+index bd5d25c3..539c0ec0 100644
+--- a/crates/ocs_text/src/shx.rs
++++ b/crates/ocs_text/src/shx.rs
+@@ -174,10 +174,49 @@ impl std::hash::Hash for dyn ShxLookup + '_ {
+     }
+ }
+ 
++/// SHX files a host handed over by name (`font_register`), for a build with no
++/// font folder. Keyed by the lowercase bare file name, which is also the path
++/// that [`crate::shape_files::find_shape_file`] gives for them.
++fn registry() -> &'static std::sync::RwLock<HashMap<String, Arc<[u8]>>> {
++    static R: OnceLock<std::sync::RwLock<HashMap<String, Arc<[u8]>>>> = OnceLock::new();
++    R.get_or_init(Default::default)
++}
++
++fn registered(path: &str) -> Option<Arc<[u8]>> {
++    registry().read().ok()?.get(path).cloned()
++}
++
++/// The registered name that a style's `file` refers to.
++pub fn registered_name(file: &str) -> Option<String> {
++    let name = file.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
++    registered(&name).map(|_| name)
++}
++
++/// Keeps `bytes` as the SHX file `name`; false when they are not one.
++pub fn register_file(name: &str, bytes: &[u8]) -> bool {
++    let name = name.to_ascii_lowercase();
++    if let Ok(mut files) = registry().write() {
++        files.insert(name.clone(), bytes.into());
++    }
++    let read = parse_file(&name);
++    let ok = read.is_some();
++    if ok {
++        if let Ok(mut c) = file_cache().lock() {
++            insert_bounded(&mut c, name, read.map(Arc::new), SHX_FILE_CACHE_MAX);
++        }
++    } else if let Ok(mut files) = registry().write() {
++        files.remove(&name);
++    }
++    ok
++}
++
+ /// Whether `path` is a file on disk. A file that was already read is known
+ /// without asking: every text resolves its font's face, and the question
+ /// costs far more than drawing the text, on every thread at once.
+ pub fn file_on_disk(path: &str) -> bool {
++    if registered(path).is_some() {
++        return true;
++    }
+     if file_cache()
+         .lock()
+         .is_ok_and(|files| bounded_get(&files, path).is_some_and(Option::is_some))
+@@ -258,7 +297,10 @@ pub fn load_file(path: &str) -> Option<Arc<ShxFile>> {
+ fn parse_file(path: &str) -> Option<ShxFile> {
+     #[cfg(any(test, feature = "test-hooks"))]
+     FILE_READS.with(|count| count.set(count.get() + 1));
+-    let bytes = std::fs::read(path).ok()?;
++    let bytes = match registered(path) {
++        Some(bytes) => bytes.to_vec(),
++        None => std::fs::read(path).ok()?,
++    };
+     // Header line: `AutoCAD-86 <kind> 1.x` + CR LF SUB.
+     let head_end = bytes.iter().position(|&b| b == 0x1A)?;
+     let header = String::from_utf8_lossy(&bytes[..head_end]);
+diff --git a/src/app/control/actions.rs b/src/app/control/actions.rs
+index 87dd0f4d..afd350d4 100644
+--- a/src/app/control/actions.rs
++++ b/src/app/control/actions.rs
+@@ -630,7 +630,6 @@ impl OpenCADStudio {
+     /// build, exactly like the print-all path. Explicitly supplied request
+     /// fields win over a layout's stored page setup; unspecified fields keep
+     /// the stored setup (layouts) or the app's plot defaults (Model).
+-    #[cfg(not(target_arch = "wasm32"))]
+     pub(in crate::app) fn control_plot(&mut self, req: &Value) -> Result<Task<Message>, Value> {
+         use crate::output::pdf_export::PdfPageInput;
+ 
+@@ -727,6 +726,17 @@ impl OpenCADStudio {
+             ));
+         }
+         let drawing_base = crate::io::drawing_dir(&self.tabs[i].scene.session.document);
++        #[cfg(target_arch = "wasm32")]
++        use crate::io::plot_style::PlotStyleTableExt as _;
++        // The web build has no plot styles folder: a host passes the bytes.
++        #[cfg(target_arch = "wasm32")]
++        if let (Some(name), Some(data)) = (style, req["plot_style_base64"].as_str()) {
++            use base64::Engine as _;
++            let bytes = base64::engine::general_purpose::STANDARD
++                .decode(data)
++                .map_err(|e| failure("plot_style_invalid", e.to_string()))?;
++            crate::io::plot_style::register_session_table(name, std::sync::Arc::new(bytes));
++        }
+         let loaded_style = match style {
+             // An existing file reports its own load error; anything else is
+             // looked up by name in the plot styles folder.
+@@ -998,12 +1008,19 @@ impl OpenCADStudio {
+                                 session.plot_style_source(document, name, &page_dialog.style_name)
+                             })
+                             .and_then(|source| source.source.sha256());
++                        #[cfg(target_arch = "wasm32")]
++                        let table: Result<crate::io::plot_style::PlotStyleTable, String> = {
++                            let _ = (named, sha256, files);
++                            Err("plot_style_files needs a file system".into())
++                        };
++                        #[cfg(not(target_arch = "wasm32"))]
+                         let table = crate::io::plot_style::resolve_external_table(
+                             &page_dialog.style_name,
+                             named,
+                             sha256,
+                             files,
+-                        )
++                        );
++                        let table = table
+                         .map_err(|error| format!("Layout {name:?}: {error}"))?;
+                         page_dialog.style_missing = false;
+                         page_dialog.style_error = None;
+diff --git a/src/app/control/mod.rs b/src/app/control/mod.rs
+index 65c1b336..45aeec0b 100644
+--- a/src/app/control/mod.rs
++++ b/src/app/control/mod.rs
+@@ -1535,9 +1535,15 @@ impl OpenCADStudio {
+             )?)))),
+             "font_register" => {
+                 let (name, bytes) = font_register_request(req)?;
+-                let (family, faces) =
++                let (family, faces) = if name.to_ascii_lowercase().ends_with(".shx") {
++                    if !crate::scene::text::shx::register_file(&name, &bytes) {
++                        return Err(failure("font_invalid", "data_base64 holds no SHX font"));
++                    }
++                    (name.clone(), 1)
++                } else {
+                     crate::scene::text::sysfont::register_font_file(&name, &bytes)
+-                        .ok_or_else(|| failure("font_invalid", "data_base64 holds no font face"))?;
++                        .ok_or_else(|| failure("font_invalid", "data_base64 holds no font face"))?
++                };
+                 // Same invalidation as a fetched web font: styles that fell
+                 // back while the file was missing lay out again.
+                 crate::scene::text::ttf_glyph::clear_fallback_cache();
+@@ -1745,7 +1751,6 @@ impl OpenCADStudio {
+             "dgn_import" => self.control_dgn_import(req)?,
+             #[cfg(not(target_arch = "wasm32"))]
+             "wblock" => self.control_wblock(req)?,
+-            #[cfg(not(target_arch = "wasm32"))]
+             "plot" => self.control_plot(req)?,
+             "entities_create" => self.control_entities_create(req)?,
+             "entities_set" => self.control_entities_set(req)?,
